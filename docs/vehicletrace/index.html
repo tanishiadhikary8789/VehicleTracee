@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0c1729" />
   <title>VehicleTrace AI · Vehicle sightings</title>
-  <link rel="stylesheet" href="styles.css?v=vehicletrace-nlq-20261203" />
+  <link rel="stylesheet" href="styles.css?v=vehicletrace-live-camera-20261206" />
 </head>
 <body>
   <header class="topbar">
@@ -24,8 +24,8 @@
     </section>
 
     <section class="connection-row" aria-live="polite">
-      <div><span id="apiLed" class="led"></span><div><b id="apiState">Inference API not connected</b><small id="apiHint">For this device, enter the public HTTPS address of the hosted Python API.</small></div></div>
-      <label class="api-url">API address<input id="apiUrl" type="url" value="" placeholder="https://your-tunnel.trycloudflare.com" autocomplete="url"><small class="api-help">Enter the public HTTPS URL provided by Cloudflare Tunnel.</small></label>
+      <div><span id="apiLed" class="led"></span><div><b id="apiState">Inference API not connected</b><small id="apiHint">Local demo: serve this page at localhost:5500 and connect to the local Python API. Remote devices need the hosted API URL.</small></div></div>
+      <label class="api-url">API address<input id="apiUrl" type="url" value="" placeholder="http://127.0.0.1:8010 or hosted HTTPS URL" autocomplete="url"><small class="api-help">Local demo: http://127.0.0.1:8010. Remote devices: enter the public HTTPS API URL.</small></label>
       <label class="api-url">API key <span class="optional">only if configured on the API</span><input id="apiKey" type="password" placeholder="Paste the API_ACCESS_TOKEN" autocomplete="current-password"><small class="api-help">Kept for this browser tab. Use the same key on each device.</small></label>
       <button id="checkApiBtn" class="button button-dark" type="button">Check API</button>
     </section>
@@ -41,7 +41,7 @@
         </div>
         <div class="video-frame live-frame" id="liveFrame">
           <video id="liveVideo" autoplay muted playsinline></video>
-          <canvas id="liveOverlay" aria-hidden="true"></canvas>
+          <canvas id="liveOverlay" aria-hidden="true" hidden></canvas>
           <div class="video-placeholder" id="livePlaceholder"><span>◉</span><b>Live camera is off</b><small>Choose Start to allow camera access on this device.</small></div>
           <span class="frame-badge" id="liveFrameBadge">WAITING</span>
         </div>
@@ -83,11 +83,13 @@
           <button id="nlqSearchButton" class="button button-blue" type="submit">Ask VehicleTrace</button>
         </div>
       </form>
-      <p class="nlq-time-note">Time filters refer only to seconds within each video clip. Real-world clock times (such as 8 PM) and calendar dates are not supported.</p>
+      <p class="nlq-time-note">Search uses stored vehicle class, approximate colour, camera label, and clip-relative time. Clock time, calendar date, gate entry, pickup subtype, and plate readability are not searchable.</p>
       <div id="nlqStatus" class="status-line" role="status">Describe a vehicle to search saved sightings using natural language.</div>
       <div id="nlqInterpretation" class="nlq-interpretation" aria-live="polite" hidden>
         <p id="nlqFilterSummary"></p>
         <p id="nlqTimeNote"></p>
+        <p id="nlqUnsupportedSummary"></p>
+        <p id="nlqScopeSummary"></p>
       </div>
       <div id="nlqResults" class="track-grid search-results"></div>
       <form id="searchForm" class="search-form">
@@ -110,6 +112,6 @@
 
     <footer class="disclosure"><b>PoC limits:</b> colour is approximate; detection can miss or misclassify vehicles. License plates are not read. IDs reset between clips and live sessions. Cross-camera re-identification remains future work. Natural-language search uses supported filters; time filters are clip-relative, not real-world clock times or dates. The Netlify site serves this interface; Python inference runs separately on the API host.</footer>
   </main>
-  <script src="app.js?v=vehicletrace-video-preview-20261203" defer></script>
+  <script src="app.js?v=vehicletrace-live-camera-20261206" defer></script>
 </body>
 </html>

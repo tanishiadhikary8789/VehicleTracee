@@ -7,6 +7,7 @@ import hmac
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import tempfile
@@ -36,6 +37,13 @@ MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "200")) * 1024 * 1024
 MAX_FRAMES = int(os.getenv("MAX_VIDEO_FRAMES", "5400"))
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 VEHICLE_CLASSES = {2, 3, 5, 7}  # COCO: car, motorcycle, bus, truck
+LIVE_CONFIDENCE = 0.1
+LIVE_IMAGE_SIZE = 800
+MIN_COLOUR_CONFIDENCE = 0.5
+MIN_COLOUR_AREA = 1024
+COLOUR_SAMPLE_INTERVAL = 5
+COLOUR_SAMPLE_WINDOW = 5
+MIN_COLOUR_CONSENSUS_SAMPLES = 3
 DATABASE_PATH = Path(os.getenv("VEHICLETRACE_DB", str(APP_DIR / "vehicletrace.db")))
 OLLAMA_GENERATE_URL = "http://127.0.0.1:11434/api/generate"
 OLLAMA_MODEL = "qwen2.5:3b"
@@ -49,6 +57,9 @@ origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "*").split(","
 for origin in ("http://127.0.0.1:8080", "http://localhost:8080"):
     if origin not in origins:
         origins.append(origin)
+test_origin = "https://tanishiadhikary8789.github.io"
+if test_origin not in origins:
+    origins.append(test_origin)
 
 
 @app.middleware("http")
@@ -117,6 +128,98 @@ def get_model() -> YOLO:
     if model is None:
         model = YOLO(MODEL_NAME)
     return model
+
+
+def box_iou(first: list[int], second: list[int]) -> float:
+    left = max(first[0], second[0])
+    top = max(first[1], second[1])
+    right = min(first[2], second[2])
+    bottom = min(first[3], second[3])
+    intersection = max(0, right - left) * max(0, bottom - top)
+    first_area = max(0, first[2] - first[0]) * max(0, first[3] - first[1])
+    second_area = max(0, second[2] - second[0]) * max(0, second[3] - second[1])
+    union = first_area + second_area - intersection
+    return intersection / union if union else 0.0
+
+
+def box_match_score(first: list[int], second: list[int]) -> float | None:
+    first_width = max(0, first[2] - first[0])
+    first_height = max(0, first[3] - first[1])
+    second_width = max(0, second[2] - second[0])
+    second_height = max(0, second[3] - second[1])
+    if not first_width or not first_height or not second_width or not second_height:
+        return None
+
+    size_ratio = max(
+        first_width / second_width,
+        second_width / first_width,
+        first_height / second_height,
+        second_height / first_height,
+    )
+    if size_ratio > 3:
+        return None
+
+    overlap = box_iou(first, second)
+    first_center = ((first[0] + first[2]) / 2, (first[1] + first[3]) / 2)
+    second_center = ((second[0] + second[2]) / 2, (second[1] + second[3]) / 2)
+    scale = max((first_width**2 + first_height**2) ** 0.5, 24)
+    distance = (
+        (first_center[0] - second_center[0]) ** 2
+        + (first_center[1] - second_center[1]) ** 2
+    ) ** 0.5 / scale
+    if overlap < 0.05 and distance > 1.25:
+        return None
+    return overlap + max(0.0, 1.0 - distance / 1.25) * 0.25
+
+
+def associate_live_track_id(
+    session: dict[str, Any],
+    bbox: list[int],
+    class_id: int,
+    byte_track_id: int | None,
+    frame_index: int,
+    used_track_ids: set[int],
+) -> int:
+    byte_track_ids = session["byte_track_ids"]
+    track_id = byte_track_ids.get(byte_track_id) if byte_track_id is not None else None
+    mapping_is_valid = False
+    if track_id is not None:
+        record = session["tracks"].get(track_id)
+        if (
+            record is None
+            or record["class_id"] != class_id
+            or frame_index - record["last_frame"] > 30
+            or box_match_score(bbox, record["last_bbox"]) is None
+        ):
+            track_id = None
+        else:
+            mapping_is_valid = True
+
+    preserve_mapping = mapping_is_valid and track_id in used_track_ids
+    if track_id in used_track_ids:
+        track_id = None
+
+    if track_id is None:
+        track_id = session["next_track_id"]
+        session["next_track_id"] += 1
+    used_track_ids.add(track_id)
+    if byte_track_id is not None and not preserve_mapping:
+        byte_track_ids[byte_track_id] = track_id
+    return track_id
+
+
+def vehicle_type_name(names: Any, class_id: int) -> str:
+    if isinstance(names, dict):
+        name = names.get(class_id)
+    elif isinstance(names, (list, tuple)) and 0 <= class_id < len(names):
+        name = names[class_id]
+    else:
+        name = None
+    if isinstance(name, str) and name.strip() and name.strip().lower() != "unknown":
+        return name.strip()
+    return {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}.get(
+        class_id, f"vehicle {class_id}"
+    )
 
 
 def parse_clip_start(value: str | None) -> datetime | None:
@@ -202,6 +305,65 @@ def estimate_colour(crop: Any) -> str:
     return "purple"
 
 
+def update_track_colour(
+    record: dict[str, Any],
+    crop: Any,
+    area: int,
+    confidence: float,
+) -> None:
+    if (
+        confidence < MIN_COLOUR_CONFIDENCE
+        or area < MIN_COLOUR_AREA
+        or record["frames_seen"] % COLOUR_SAMPLE_INTERVAL != 0
+    ):
+        return
+
+    colour = estimate_colour(crop)
+    if colour == "unknown":
+        return
+
+    samples: list[str] = record["colour_samples"]
+    samples.append(colour)
+    del samples[:-COLOUR_SAMPLE_WINDOW]
+
+    counts: dict[str, int] = {}
+    for sample in samples:
+        counts[sample] = counts.get(sample, 0) + 1
+
+    highest_count = max(counts.values())
+    leaders = [sample for sample, count in counts.items() if count == highest_count]
+    has_majority = highest_count > len(samples) / 2
+
+    if len(samples) < MIN_COLOUR_CONSENSUS_SAMPLES:
+        if len(leaders) == 1:
+            record["colour"] = leaders[0]
+    elif has_majority:
+        record["colour"] = leaders[0]
+
+
+def update_live_track_colour(record: dict[str, Any], crop: Any, area: int) -> None:
+    if area < 256:
+        return
+
+    colour = estimate_colour(crop)
+    if colour == "unknown":
+        return
+
+    samples: list[str] = record["colour_samples"]
+    samples.append(colour)
+    del samples[:-COLOUR_SAMPLE_WINDOW]
+
+    counts: dict[str, int] = {}
+    for sample in samples:
+        counts[sample] = counts.get(sample, 0) + 1
+    highest_count = max(counts.values())
+    leaders = [sample for sample, count in counts.items() if count == highest_count]
+    if record["colour"] == "unknown" and len(leaders) == 1:
+        record["colour"] = leaders[0]
+    elif highest_count > len(samples) / 2:
+        record["colour"] = leaders[0]
+
+
 
 def encode_crop(crop: Any) -> bytes | None:
     if crop is None or crop.size == 0:
@@ -244,6 +406,15 @@ NLQ_COLOURS = {
     "white", "silver / gray", "black", "red", "orange",
     "yellow", "green", "blue", "purple", "unknown",
 }
+NLQ_TIME_FILTER_NOTE = (
+    "Only seconds relative to the start of a clip are searchable. "
+    "Clock times, calendar dates, and campus-entry events are not indexed."
+)
+NLQ_RESULT_SCOPE_NOTE = (
+    "Results are saved track summaries (one row per job and temporary track ID), "
+    "not frame-by-frame sightings. There is no permanent cross-camera vehicle "
+    "identity; at most 100 rows are returned."
+)
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -257,6 +428,227 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def _empty_nlq_filters() -> dict[str, Any]:
+    return {
+        "vehicle_type": None,
+        "colour": None,
+        "camera_id": None,
+        "min_seconds": None,
+        "max_seconds": None,
+    }
+
+
+def _clock_time_requested(query: str) -> bool:
+    time_of_day = r"\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)"
+    return bool(
+        re.search(rf"\b(?:after|before|at|around|since)\s+{time_of_day}\b", query)
+        or re.search(rf"\b{time_of_day}\b", query)
+    )
+
+
+def unsupported_nlq_conditions(query: str) -> list[str]:
+    normalized = " ".join(query.casefold().split())
+    unsupported: list[str] = []
+
+    if re.search(r"\b(?:pick[\s-]?up|open[\s-]?bed)\b", normalized):
+        unsupported.append(
+            "Pickup/open-bed subtype is not stored; only the generic truck class can be searched."
+        )
+
+    entry_requested = bool(
+        re.search(
+            r"\b(?:enter(?:ed|ing)?|entry|arriv(?:e|ed|ing))\b.{0,50}\b(?:campus|gate)\b",
+            normalized,
+        )
+        or re.search(
+            r"\b(?:campus|gate)\b.{0,50}\b(?:enter(?:ed|ing)?|entry|arriv(?:e|ed|ing))\b",
+            normalized,
+        )
+    )
+    clock_time = _clock_time_requested(normalized)
+    if entry_requested and clock_time:
+        unsupported.append(
+            "Campus-entry time after a clock time cannot be applied; gate-entry events and their timestamps are not stored."
+        )
+    elif entry_requested:
+        unsupported.append("Campus gate-entry events are not stored.")
+    elif clock_time:
+        unsupported.append(
+            "Clock-time conditions cannot be applied; only clip-relative seconds are searchable."
+        )
+
+    if re.search(
+        r"\b(?:today|yesterday|tomorrow|last\s+night|this\s+morning|last\s+week)\b"
+        r"|\b\d{4}-\d{1,2}-\d{1,2}\b",
+        normalized,
+    ):
+        unsupported.append("Calendar-date conditions are not searchable.")
+
+    if re.search(r"\b(?:license\s+)?plate\b", normalized) and re.search(
+        r"\b(?:unreadable|illegible|blurred|obscured|ocr|readable)\b", normalized
+    ):
+        unsupported.append(
+            "Plate text/readability is not stored; results cannot be verified or filtered by plate status."
+        )
+
+    if re.search(r"\broof[\s-]?rack\b", normalized):
+        unsupported.append("Roof-rack attributes are not extracted or stored.")
+    if re.search(r"\b(?:suvs?|sedans?|vans?|minivans?|hatchbacks?|coupes?)\b", normalized):
+        unsupported.append("Specific vehicle body subtypes are not stored; only generic classes are searchable.")
+    if re.search(r"\bbody\s+shape\b|\bshape\s+profile\b", normalized):
+        unsupported.append("Body-shape attributes are not extracted or stored.")
+    if re.search(r"\bcolour\s+distribution\b|\bcolor\s+distribution\b", normalized):
+        unsupported.append("Colour distributions are not stored; only one approximate colour label is available.")
+
+    vehicle_types = {
+        vehicle_type
+        for vehicle_type, pattern in (
+            ("car", r"\bcars?\b"),
+            ("motorcycle", r"\b(?:motorcycles?|motorbikes?)\b"),
+            ("bus", r"\bbuses?\b"),
+            ("truck", r"\b(?:trucks?|pick[\s-]?up(?:\s+truck)?)\b"),
+        )
+        if re.search(pattern, normalized)
+    }
+    if len(vehicle_types) > 1:
+        unsupported.append("Multiple vehicle types cannot be combined in one search; search each type separately.")
+
+    colours = {
+        colour
+        for colour, pattern in (
+            ("silver / gray", r"\b(?:silver|gr[ae]y)\b"),
+            ("white", r"\bwhite\b"),
+            ("black", r"\bblack\b"),
+            ("red", r"\bred\b"),
+            ("orange", r"\borange\b"),
+            ("yellow", r"\byellow\b"),
+            ("green", r"\bgreen\b"),
+            ("blue", r"\bblue\b"),
+            ("purple", r"\bpurple\b"),
+            ("unknown", r"\bunknown\s+colou?r\b"),
+        )
+        if re.search(pattern, normalized)
+    }
+    if len(colours) > 1:
+        unsupported.append("Multiple colours cannot be combined in one search; search each colour separately.")
+
+    return unsupported
+
+
+def parse_nlq_deterministically(query: str) -> dict[str, Any] | None:
+    """Extract filters supported by stored fields without requiring Ollama."""
+    normalized = " ".join(query.casefold().split())
+    filters = _empty_nlq_filters()
+    recognized = False
+
+    vehicle_type_patterns = (
+        ("motorcycle", r"\b(?:motorcycles?|motorbikes?)\b"),
+        ("bus", r"\bbuses?\b"),
+        ("truck", r"\b(?:trucks?|pick[\s-]?up(?:\s+truck)?)\b"),
+        ("car", r"\bcars?\b"),
+    )
+    detected_types = [
+        vehicle_type
+        for vehicle_type, pattern in vehicle_type_patterns
+        if re.search(pattern, normalized)
+    ]
+    if len(detected_types) == 1:
+        filters["vehicle_type"] = detected_types[0]
+        recognized = True
+    elif len(detected_types) > 1:
+        recognized = True
+
+    colour_patterns = (
+        ("silver / gray", r"\b(?:silver|gr[ae]y)\b"),
+        ("white", r"\bwhite\b"),
+        ("black", r"\bblack\b"),
+        ("red", r"\bred\b"),
+        ("orange", r"\borange\b"),
+        ("yellow", r"\byellow\b"),
+        ("green", r"\bgreen\b"),
+        ("blue", r"\bblue\b"),
+        ("purple", r"\bpurple\b"),
+        ("unknown", r"\bunknown\s+colou?r\b"),
+    )
+    detected_colours = [
+        colour
+        for colour, pattern in colour_patterns
+        if re.search(pattern, normalized)
+    ]
+    if len(detected_colours) == 1:
+        filters["colour"] = detected_colours[0]
+        recognized = True
+    elif len(detected_colours) > 1:
+        recognized = True
+
+    camera_match = re.search(
+        r"\b(?:near|at|from|camera(?:\s+id)?|zone)\s+(?:the\s+)?"
+        r"([a-z0-9][a-z0-9 _-]{0,79})",
+        normalized,
+    )
+    if camera_match:
+        camera_id = re.split(
+            r"\b(?:in|during|after|before|within|between|and|with|on|around|since)\b|[,;.!?]",
+            camera_match.group(1),
+            maxsplit=1,
+        )[0].strip(" -")
+        is_time_or_date = bool(
+            re.fullmatch(
+                r"\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?"
+                r"|today|yesterday|tomorrow|last\s+night|this\s+morning|last\s+week"
+                r"|\d{4}-\d{1,2}-\d{1,2}",
+                camera_id,
+            )
+        )
+        if camera_id and not is_time_or_date:
+            filters["camera_id"] = camera_id
+            recognized = True
+
+    between_match = re.search(
+        r"\bbetween\s+(\d+(?:\.\d+)?)\s+and\s+"
+        r"(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?)\b",
+        normalized,
+    )
+    if between_match:
+        multiplier = 60 if between_match.group(3).startswith(("minute", "min")) else 1
+        filters["min_seconds"] = float(between_match.group(1)) * multiplier
+        filters["max_seconds"] = float(between_match.group(2)) * multiplier
+        recognized = True
+    else:
+        first_match = re.search(
+            r"\b(?:in\s+|within\s+|during\s+)?(?:the\s+)?first\s+"
+            r"(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?)\b",
+            normalized,
+        )
+        min_match = re.search(
+            r"\b(?:after|past|at\s+least|more\s+than)\s+"
+            r"(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?)\b",
+            normalized,
+        )
+        max_match = re.search(
+            r"\b(?:before|up\s+to|no\s+later\s+than)\s+"
+            r"(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?)\b",
+            normalized,
+        )
+        for match, key in (
+            (first_match, "max_seconds"),
+            (min_match, "min_seconds"),
+            (max_match, "max_seconds"),
+        ):
+            if match:
+                multiplier = 60 if match.group(2).startswith(("minute", "min")) else 1
+                filters[key] = float(match.group(1)) * multiplier
+                recognized = True
+
+    broad_search = re.search(
+        r"\b(?:all|any|every)\s+(?:saved\s+)?(?:vehicles?|sightings?|tracks?)\b",
+        normalized,
+    )
+    if recognized or unsupported_nlq_conditions(normalized) or broad_search:
+        return filters
+    return None
 
 
 def parse_nlq_filters(response_text: str) -> dict[str, Any]:
@@ -319,7 +711,11 @@ def parse_nlq_filters(response_text: str) -> dict[str, Any]:
 
 
 def interpret_nlq(query: str) -> dict[str, Any]:
-    """Ask the local Ollama model for filters; never accept generated SQL."""
+    """Use deterministic filters first, with Ollama only for unparsed queries."""
+    deterministic_filters = parse_nlq_deterministically(query)
+    if deterministic_filters is not None:
+        return deterministic_filters
+
     schema = {
         "type": "object",
         "properties": {
@@ -365,6 +761,16 @@ def interpret_nlq(query: str) -> dict[str, Any]:
         with urlopen(request, timeout=OLLAMA_REQUEST_TIMEOUT_SECONDS) as response:
             ollama_result = json.loads(response.read())
     except HTTPError as exc:
+        exc.close()
+        if exc.code == 404:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"Local Ollama model '{OLLAMA_MODEL}' is not installed. "
+                    "Install it to use free-form searches; built-in vehicle, "
+                    "colour, camera, and clip-time searches remain available."
+                ),
+            ) from exc
         raise HTTPException(
             status_code=502,
             detail=f"Local Ollama API returned HTTP {exc.code}.",
@@ -413,6 +819,9 @@ def create_live_session(camera_id: str = Form("Browser camera")) -> dict[str, An
             "started_at": started_at,
             "started_monotonic": time.monotonic(),
             "tracks": {},
+            "next_track_id": 1,
+            "byte_track_ids": {},
+            "frame_index": 0,
             "lock": threading.Lock(),
         }
     return {
@@ -449,62 +858,94 @@ def analyze_live_frame(session_id: str, frame: UploadFile = File(...)) -> dict[s
         now = datetime.now().astimezone()
         detections: list[dict[str, Any]] = []
         with session["lock"], inference_lock:
+            with live_sessions_lock:
+                if live_sessions.get(session_id) is not session:
+                    raise HTTPException(status_code=404, detail="Live camera session has ended.")
+            session["frame_index"] += 1
+            frame_index = session["frame_index"]
             result = session["model"].track(
                 image,
                 persist=True,
                 tracker="bytetrack.yaml",
                 classes=sorted(VEHICLE_CLASSES),
+                conf=LIVE_CONFIDENCE,
+                imgsz=LIVE_IMAGE_SIZE,
                 verbose=False,
             )[0]
             boxes = result.boxes
+            used_track_ids: set[int] = set()
             if boxes is not None and len(boxes):
                 coords = boxes.xyxy.cpu().tolist()
                 confidences = boxes.conf.cpu().tolist()
                 class_ids = boxes.cls.int().cpu().tolist()
                 ids = boxes.id.int().cpu().tolist() if boxes.id is not None else [None] * len(coords)
-                for track_id, xyxy, confidence, class_id in zip(ids, coords, confidences, class_ids):
+                for byte_track_id, xyxy, confidence, class_id in zip(ids, coords, confidences, class_ids):
+                    if byte_track_id is None:
+                        continue
                     x1, y1, x2, y2 = [int(value) for value in xyxy]
                     x1, y1 = max(0, x1), max(0, y1)
                     x2, y2 = min(width, x2), min(height, y2)
-                    vehicle_type = str(session["model"].names.get(class_id, f"vehicle {class_id}"))
-                    current: dict[str, Any] = {
-                        "track_id": int(track_id) if track_id is not None else None,
-                        "vehicle_type": vehicle_type,
-                        "confidence": round(float(confidence), 3),
-                        "bbox": [x1, y1, x2, y2],
-                    }
-                    if track_id is not None:
-                        track_id = int(track_id)
-                        record = session["tracks"].setdefault(
-                            track_id,
-                            {
-                                "vehicle_type": vehicle_type,
-                                "colour": "unknown",
-                                "first_seconds": elapsed,
-                                "last_seconds": elapsed,
-                                "frames_seen": 0,
-                                "confidence_sum": 0.0,
-                                "best_area": 0,
-                                "best_crop": None,
-                            },
-                        )
-                        record["last_seconds"] = elapsed
-                        record["frames_seen"] += 1
-                        record["confidence_sum"] += float(confidence)
-                        crop = image[y1:y2, x1:x2]
-                        area = max(0, x2 - x1) * max(0, y2 - y1)
-                        if area > record["best_area"]:
-                            encoded_crop = encode_crop(crop)
-                            if encoded_crop:
-                                record["best_area"] = area
-                                record["best_crop"] = encoded_crop
-                                record["colour"] = estimate_colour(crop)
-                        current["colour"] = record["colour"]
-                    detections.append(current)
+                    if x2 <= x1 or y2 <= y1:
+                        continue
 
+                    bbox = [x1, y1, x2, y2]
+                    class_id = int(class_id)
+                    track_id = associate_live_track_id(
+                        session,
+                        bbox,
+                        class_id,
+                        int(byte_track_id),
+                        frame_index,
+                        used_track_ids,
+                    )
+
+                    vehicle_type = vehicle_type_name(session["model"].names, class_id)
+                    record = session["tracks"].setdefault(
+                        track_id,
+                        {
+                            "vehicle_type": vehicle_type,
+                            "class_id": class_id,
+                            "colour": "unknown",
+                            "colour_samples": [],
+                            "first_seconds": elapsed,
+                            "last_seconds": elapsed,
+                            "frames_seen": 0,
+                            "confidence_sum": 0.0,
+                            "best_area": 0,
+                            "best_crop": None,
+                        },
+                    )
+                    record["vehicle_type"] = vehicle_type
+                    record["last_seconds"] = elapsed
+                    record["last_bbox"] = bbox
+                    record["last_frame"] = frame_index
+                    record["frames_seen"] += 1
+                    record["confidence_sum"] += float(confidence)
+                    crop = image[y1:y2, x1:x2]
+                    area = max(0, x2 - x1) * max(0, y2 - y1)
+                    if area > record["best_area"]:
+                        encoded_crop = encode_crop(crop)
+                        if encoded_crop:
+                            record["best_area"] = area
+                            record["best_crop"] = encoded_crop
+                    update_live_track_colour(record, crop, area)
+
+                    detections.append(
+                        {
+                            "track_id": track_id,
+                            "vehicle_type": vehicle_type,
+                            "confidence": round(float(confidence), 3),
+                            "bbox": bbox,
+                            "colour": record["colour"],
+                        }
+                    )
+
+            active_track_ids = {item["track_id"] for item in detections}
             response_tracks: list[dict[str, Any]] = []
             with db_connect() as connection:
                 for track_id, record in sorted(session["tracks"].items()):
+                    if track_id not in active_track_ids:
+                        continue
                     first_seen = (session["started_at"] + timedelta(seconds=record["first_seconds"])).isoformat(timespec="seconds")
                     last_seen = (session["started_at"] + timedelta(seconds=record["last_seconds"])).isoformat(timespec="seconds")
                     average_confidence = record["confidence_sum"] / max(1, record["frames_seen"])
@@ -556,10 +997,55 @@ def stop_live_session(session_id: str) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Live camera session not found.") from exc
     with live_sessions_lock:
-        session = live_sessions.pop(session_id, None)
+        session = live_sessions.get(session_id)
     if session is None:
-        return {"stopped": True, "tracks_saved": 0}
-    return {"stopped": True, "tracks_saved": len(session["tracks"]), "camera_id": session["camera_id"]}
+        with db_connect() as connection:
+            tracks_saved = connection.execute(
+                "SELECT COUNT(*) FROM vehicle_tracks WHERE job_id = ?", (session_id,)
+            ).fetchone()[0]
+        return {
+            "stopped": True,
+            "tracks_saved": tracks_saved,
+            "persistence_completed": True,
+        }
+
+    with session["lock"]:
+        with live_sessions_lock:
+            session_is_registered = live_sessions.get(session_id) is session
+        if not session_is_registered:
+            with db_connect() as connection:
+                tracks_saved = connection.execute(
+                    "SELECT COUNT(*) FROM vehicle_tracks WHERE job_id = ?", (session_id,)
+                ).fetchone()[0]
+            return {
+                "stopped": True,
+                "tracks_saved": tracks_saved,
+                "persistence_completed": True,
+            }
+
+        with db_connect() as connection:
+            tracks_saved = connection.execute(
+                "SELECT COUNT(*) FROM vehicle_tracks WHERE job_id = ?", (session_id,)
+            ).fetchone()[0]
+        expected_tracks = len(session["tracks"])
+        if tracks_saved != expected_tracks:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Live camera stopped, but SQLite persistence is incomplete "
+                    f"({tracks_saved} of {expected_tracks} tracks saved)."
+                ),
+            )
+
+        with live_sessions_lock:
+            live_sessions.pop(session_id, None)
+
+    return {
+        "stopped": True,
+        "tracks_saved": tracks_saved,
+        "persistence_completed": True,
+        "camera_id": session["camera_id"],
+    }
 
 
 @app.post("/api/analyze")
@@ -656,6 +1142,7 @@ def analyze_video(
                                 "confidence_sum": 0.0,
                                 "best_area": 0,
                                 "best_crop": None,
+                                "colour_samples": [],
                             },
                         )
                         record["last_seconds"] = relative_seconds
@@ -668,7 +1155,7 @@ def analyze_video(
                             if encoded_crop:
                                 record["best_area"] = area
                                 record["best_crop"] = encoded_crop
-                                record["colour"] = estimate_colour(vehicle_crop)
+                        update_track_colour(record, vehicle_crop, area, float(confidence))
                     id_text = f" #{int(track_id)}" if track_id is not None else ""
                     display = f"{label}{id_text} {float(confidence):.2f}"
                     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
@@ -842,17 +1329,27 @@ def search_tracks_natural_language(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(query, str) or not query.strip() or len(query) > 500:
         raise HTTPException(status_code=422, detail="Query must be a non-empty string of at most 500 characters.")
 
-    filters = interpret_nlq(query.strip())
-    results = search_tracks(
-        vehicle_type=filters["vehicle_type"],
-        colour=filters["colour"],
-        camera_id=filters["camera_id"],
-        after_seconds=filters["min_seconds"],
-        before_seconds=filters["max_seconds"],
-        job_id=None,
-    )
+    query = query.strip()
+    filters = interpret_nlq(query)
+    unsupported_conditions = unsupported_nlq_conditions(query)
+    search_performed = any(value is not None for value in filters.values()) or not unsupported_conditions
+    if search_performed:
+        results = search_tracks(
+            vehicle_type=filters["vehicle_type"],
+            colour=filters["colour"],
+            camera_id=filters["camera_id"],
+            after_seconds=filters["min_seconds"],
+            before_seconds=filters["max_seconds"],
+            job_id=None,
+        )
+    else:
+        results = {"count": 0, "tracks": []}
     return {
         "filters": filters,
-        "time_filter_note": "Time filters are relative to the start of a clip; real-world clock-time searches are not supported.",
+        "unsupported_conditions": unsupported_conditions,
+        "query_coverage": "partial" if unsupported_conditions else "supported",
+        "search_performed": search_performed,
+        "time_filter_note": NLQ_TIME_FILTER_NOTE,
+        "result_scope_note": NLQ_RESULT_SCOPE_NOTE,
         **results,
     }

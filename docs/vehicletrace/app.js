@@ -23,6 +23,8 @@ const nlqStatus = document.querySelector('#nlqStatus');
 const nlqInterpretation = document.querySelector('#nlqInterpretation');
 const nlqFilterSummary = document.querySelector('#nlqFilterSummary');
 const nlqTimeNote = document.querySelector('#nlqTimeNote');
+const nlqUnsupportedSummary = document.querySelector('#nlqUnsupportedSummary');
+const nlqScopeSummary = document.querySelector('#nlqScopeSummary');
 const nlqResults = document.querySelector('#nlqResults');
 
 let liveStream = null;
@@ -30,6 +32,22 @@ let liveSessionId = null;
 let liveApiBase = '';
 let liveActive = false;
 let liveTimer = null;
+let liveRunId = 0;
+let liveFramePromise = null;
+let livePreviewFrameCallbackId = null;
+let livePreviewFrameCount = 0;
+let livePreviewWindowStartedAt = null;
+let livePreviewFps = 0;
+let liveDetectionFps = 0;
+let liveLastDetectionAt = 0;
+const liveTracksById = new Map();
+const liveTrackCardElements = new Map();
+const liveDetectionBoxRetentionMs = 400;
+const liveDetectionBoxesById = new Map();
+let liveDetectionBoxExpiryTimer = null;
+let liveDetectionFrameWidth = 0;
+let liveDetectionFrameHeight = 0;
+let liveLastAnalyzedFrame = null;
 let annotatedVideoObjectUrl = null;
 let originalVideoObjectUrl = null;
 
@@ -57,6 +75,15 @@ function apiFetch(url, options = {}) {
 }
 
 async function checkApi() {
+  if (location.protocol === 'file:') {
+    setApiStatus(
+      false,
+      'Serve VehicleTrace over localhost',
+      'Opening this page as file:// is blocked by browser CORS. Serve the site at http://localhost:5500, then connect to the API.'
+    );
+    return false;
+  }
+
   let base;
   try {
     base = getApiBase();
@@ -70,7 +97,7 @@ async function checkApi() {
   const timeout = setTimeout(() => controller.abort(), 4500);
   try {
     const response = await apiFetch(`${base}/api/health`, { signal: controller.signal });
-    if (response.status === 401) throw new Error('API key rejected');
+    if (response.status === 401) throw new Error('API key missing or rejected');
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const health = await response.json();
     const isVehicleTraceApi = health.project === 'VehicleTrace AI'
@@ -82,8 +109,8 @@ async function checkApi() {
     return true;
   } catch (error) {
     const localApi = ['localhost', '127.0.0.1', '::1'].includes(new URL(base).hostname);
-    const detail = error.message === 'API key rejected'
-      ? 'The API rejected this key. Check it matches API_ACCESS_TOKEN on the server.'
+    const detail = error.message === 'API key missing or rejected'
+      ? 'Enter the same API_ACCESS_TOKEN configured on the API host.'
       : error.message === 'wrong API service'
         ? 'This address responds, but it is not the VehicleTrace vehicle API. Run the matching api/main.py from the merged project.'
       : error.name === 'AbortError'
@@ -168,7 +195,23 @@ function renderTrackCards(container, tracks, emptyMessage = 'No vehicle tracks w
   });
 }
 
-function renderNlqInterpretation(filters, timeFilterNote) {
+function mergeLiveTrackUpdates(tracks) {
+  tracks.forEach(track => {
+    liveTracksById.set(track.track_id, track);
+    const holder = document.createElement('div');
+    renderTrackCards(holder, [track]);
+    const card = holder.firstElementChild;
+    const previousCard = liveTrackCardElements.get(track.track_id);
+    if (previousCard) previousCard.replaceWith(card);
+    else liveTrackList.append(card);
+    liveTrackCardElements.set(track.track_id, card);
+  });
+
+  if (liveTrackCardElements.size) liveTrackList.classList.remove('empty-grid');
+  else renderTrackCards(liveTrackList, [], 'No vehicles detected in this view yet.');
+}
+
+function renderNlqInterpretation(filters, timeFilterNote, unsupportedConditions, resultScopeNote) {
   const labels = {
     vehicle_type: 'Vehicle type',
     colour: 'Colour',
@@ -180,9 +223,13 @@ function renderNlqInterpretation(filters, timeFilterNote) {
     .filter(([key, value]) => Object.prototype.hasOwnProperty.call(labels, key) && value !== null && value !== undefined)
     .map(([key, value]) => `${labels[key]}: ${value}${key.endsWith('_seconds') ? ' seconds into the clip' : ''}`);
   nlqFilterSummary.textContent = interpreted.length
-    ? `Interpreted filters: ${interpreted.join(' · ')}`
-    : 'Interpreted filters: none (searching all saved sightings).';
+    ? `Supported filters applied: ${interpreted.join(' · ')}`
+    : 'Supported filters applied: none.';
   nlqTimeNote.textContent = timeFilterNote;
+  nlqUnsupportedSummary.textContent = unsupportedConditions.length
+    ? `Not applied: ${unsupportedConditions.join(' · ')}`
+    : 'No unsupported query conditions detected.';
+  nlqScopeSummary.textContent = resultScopeNote;
   nlqInterpretation.hidden = false;
 }
 
@@ -192,11 +239,63 @@ async function blobFromCanvas(canvas) {
   });
 }
 
-function drawDetections(data) {
+function updateLiveFrameBadge() {
+  const badge = document.querySelector('#liveFrameBadge');
+  const settings = liveStream?.getVideoTracks()[0]?.getSettings?.() || {};
+  const previewFps = livePreviewFps || Number(settings.frameRate) || 0;
+  const previewLabel = previewFps ? previewFps.toFixed(1) : '—';
+  const detectionLabel = liveDetectionFps ? liveDetectionFps.toFixed(1) : '—';
+  badge.textContent = `PREVIEW ${previewLabel} · AI ${detectionLabel} FPS`;
+  badge.title = `${liveVideo.videoWidth}×${liveVideo.videoHeight} camera capture; AI rate is completed frame responses per second.`;
+}
+
+function startLivePreviewFpsMeasurement() {
+  livePreviewFrameCount = 0;
+  livePreviewWindowStartedAt = null;
+  livePreviewFps = 0;
+  if (typeof liveVideo.requestVideoFrameCallback !== 'function') {
+    updateLiveFrameBadge();
+    return;
+  }
+
+  const measurePresentedFrame = now => {
+    if (!liveStream) return;
+    if (livePreviewWindowStartedAt === null) {
+      livePreviewWindowStartedAt = now;
+    } else {
+      livePreviewFrameCount += 1;
+    }
+    const elapsed = now - livePreviewWindowStartedAt;
+    if (elapsed >= 1000) {
+      livePreviewFps = livePreviewFrameCount * 1000 / elapsed;
+      livePreviewFrameCount = 0;
+      livePreviewWindowStartedAt = now;
+      updateLiveFrameBadge();
+    }
+    livePreviewFrameCallbackId = liveVideo.requestVideoFrameCallback(measurePresentedFrame);
+  };
+  livePreviewFrameCallbackId = liveVideo.requestVideoFrameCallback(measurePresentedFrame);
+  updateLiveFrameBadge();
+}
+
+function stopLivePreviewFpsMeasurement() {
+  if (livePreviewFrameCallbackId !== null && typeof liveVideo.cancelVideoFrameCallback === 'function') {
+    liveVideo.cancelVideoFrameCallback(livePreviewFrameCallbackId);
+  }
+  livePreviewFrameCallbackId = null;
+  livePreviewFrameCount = 0;
+  livePreviewWindowStartedAt = null;
+  livePreviewFps = 0;
+  liveDetectionFps = 0;
+  liveLastDetectionAt = 0;
+}
+
+function drawDetections(data, sourceFrame) {
+  if (sourceFrame) liveOverlay.hidden = false;
   const frameWidth = Number(data.frame_width);
   const frameHeight = Number(data.frame_height);
-  const boxWidth = liveFrame.clientWidth;
-  const boxHeight = liveFrame.clientHeight;
+  const boxWidth = liveOverlay.clientWidth;
+  const boxHeight = liveOverlay.clientHeight;
   if (!frameWidth || !frameHeight || !boxWidth || !boxHeight) return;
 
   // Match object-fit:contain when a portrait camera is shown in a landscape panel.
@@ -209,6 +308,7 @@ function drawDetections(data) {
   liveOverlay.height = Math.round(boxHeight * pixelRatio);
   context.clearRect(0, 0, liveOverlay.width, liveOverlay.height);
   context.setTransform(pixelRatio * scale, 0, 0, pixelRatio * scale, pixelRatio * offsetX, pixelRatio * offsetY);
+  if (sourceFrame) context.drawImage(sourceFrame, 0, 0, frameWidth, frameHeight);
   context.lineWidth = 2.5 / scale;
   context.font = `700 ${14 / scale}px system-ui`;
   (data.detections || []).forEach(item => {
@@ -218,7 +318,11 @@ function drawDetections(data) {
     const x2 = Math.max(x1, Math.min(frameWidth, rawX2));
     const y2 = Math.max(y1, Math.min(frameHeight, rawY2));
     if (x2 <= x1 || y2 <= y1) return;
-    const label = `${item.vehicle_type}${item.track_id === null ? '' : ` #${item.track_id}`}`;
+    const trackId = Number(item.track_id);
+    if (!Number.isSafeInteger(trackId) || trackId < 1) {
+      throw new Error('Live detection is missing its temporary vehicle ID.');
+    }
+    const label = `${item.vehicle_type} #${trackId}`;
     context.strokeStyle = '#42f5a1';
     context.fillStyle = '#42f5a1';
     context.strokeRect(x1, y1, x2 - x1, y2 - y1);
@@ -231,14 +335,90 @@ function drawDetections(data) {
   });
 }
 
+function redrawRetainedLiveDetectionBoxes(sourceFrame = liveLastAnalyzedFrame) {
+  drawDetections({
+    frame_width: liveDetectionFrameWidth,
+    frame_height: liveDetectionFrameHeight,
+    detections: Array.from(liveDetectionBoxesById.values(), entry => entry.detection),
+  }, sourceFrame);
+}
+
+function scheduleLiveDetectionBoxExpiry() {
+  clearTimeout(liveDetectionBoxExpiryTimer);
+  liveDetectionBoxExpiryTimer = null;
+  if (!liveDetectionBoxesById.size) return;
+
+  const expiresAt = Math.min(...Array.from(liveDetectionBoxesById.values(), entry => entry.lastSeenAt + liveDetectionBoxRetentionMs));
+  liveDetectionBoxExpiryTimer = setTimeout(() => {
+    liveDetectionBoxExpiryTimer = null;
+    const now = performance.now();
+    for (const [trackId, entry] of liveDetectionBoxesById) {
+      if (now - entry.lastSeenAt >= liveDetectionBoxRetentionMs) liveDetectionBoxesById.delete(trackId);
+    }
+    redrawRetainedLiveDetectionBoxes();
+    scheduleLiveDetectionBoxExpiry();
+  }, Math.max(0, expiresAt - performance.now()));
+}
+
+function updateLiveDetectionBoxes(data, sourceFrame) {
+  const now = performance.now();
+  liveDetectionFrameWidth = Number(data.frame_width);
+  liveDetectionFrameHeight = Number(data.frame_height);
+  liveLastAnalyzedFrame = sourceFrame;
+  (data.detections || []).forEach(detection => {
+    const trackId = Number(detection.track_id);
+    if (!Number.isSafeInteger(trackId) || trackId < 1) {
+      throw new Error('Live detection is missing its temporary vehicle ID.');
+    }
+    liveDetectionBoxesById.set(trackId, { detection, lastSeenAt: now });
+  });
+  for (const [trackId, entry] of liveDetectionBoxesById) {
+    if (now - entry.lastSeenAt >= liveDetectionBoxRetentionMs) liveDetectionBoxesById.delete(trackId);
+  }
+  redrawRetainedLiveDetectionBoxes(sourceFrame);
+  scheduleLiveDetectionBoxExpiry();
+}
+
+function clearLiveDetectionBoxes() {
+  clearTimeout(liveDetectionBoxExpiryTimer);
+  liveDetectionBoxExpiryTimer = null;
+  liveDetectionBoxesById.clear();
+  liveDetectionFrameWidth = 0;
+  liveDetectionFrameHeight = 0;
+  liveLastAnalyzedFrame = null;
+  const context = liveOverlay.getContext('2d');
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.clearRect(0, 0, liveOverlay.width, liveOverlay.height);
+}
+
+function scheduleLiveFrame(delay = 0) {
+  if (!liveActive) return;
+  liveTimer = setTimeout(() => {
+    liveTimer = null;
+    const framePromise = processLiveFrame();
+    liveFramePromise = framePromise;
+    void framePromise.then(
+      () => {
+        if (liveFramePromise === framePromise) liveFramePromise = null;
+      },
+      error => {
+        if (liveFramePromise === framePromise) liveFramePromise = null;
+        console.error('Live frame processing failed.', error);
+      }
+    );
+  }, delay);
+}
+
 async function processLiveFrame() {
   if (!liveActive || !liveSessionId) return;
+  const sessionId = liveSessionId;
+  const runId = liveRunId;
   try {
     if (liveVideo.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !liveVideo.videoWidth) {
-      liveTimer = setTimeout(processLiveFrame, 300);
+      scheduleLiveFrame(300);
       return;
     }
-    const scale = Math.min(1, 640 / liveVideo.videoWidth);
+    const scale = Math.min(1, 960 / liveVideo.videoWidth);
     const width = Math.max(1, Math.round(liveVideo.videoWidth * scale));
     const height = Math.max(1, Math.round(liveVideo.videoHeight * scale));
     const canvas = document.createElement('canvas');
@@ -246,23 +426,31 @@ async function processLiveFrame() {
     canvas.height = height;
     canvas.getContext('2d').drawImage(liveVideo, 0, 0, width, height);
     const blob = await blobFromCanvas(canvas);
+    if (!liveActive || runId !== liveRunId || sessionId !== liveSessionId) return;
     const body = new FormData();
     body.append('frame', blob, 'live-frame.jpg');
-    const response = await apiFetch(`${liveApiBase}/api/live/sessions/${liveSessionId}/frame`, { method: 'POST', body });
+    const response = await apiFetch(`${liveApiBase}/api/live/sessions/${sessionId}/frame`, {
+      method: 'POST',
+      body,
+    });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || `Live inference returned ${response.status}.`);
-    drawDetections(data);
-    renderTrackCards(liveTrackList, data.tracks || [], 'No vehicles detected in this view yet.');
-    liveTrackCount.textContent = String(data.tracks?.length || 0);
+    if (!liveActive || runId !== liveRunId || sessionId !== liveSessionId) return;
+    updateLiveDetectionBoxes(data, canvas);
+    const completedAt = performance.now();
+    if (liveLastDetectionAt) liveDetectionFps = 1000 / (completedAt - liveLastDetectionAt);
+    liveLastDetectionAt = completedAt;
+    updateLiveFrameBadge();
+    mergeLiveTrackUpdates(data.tracks || []);
+    liveTrackCount.textContent = String(liveTracksById.size);
     const detections = data.detections?.length || 0;
     const liveMessage = detections
-      ? `${detections} vehicle box${detections === 1 ? '' : 'es'} in latest frame · ${data.tracks?.length || 0} temporary track${data.tracks?.length === 1 ? '' : 's'} saved.`
-      : `No vehicle detected in this frame yet · ${data.tracks?.length || 0} temporary track${data.tracks?.length === 1 ? '' : 's'} saved. Keep the vehicle visible and in focus.`;
+      ? `${detections} vehicle box${detections === 1 ? '' : 'es'} in latest frame · ${liveTracksById.size} temporary track${liveTracksById.size === 1 ? '' : 's'} saved.`
+      : `No vehicle detected in this frame yet · ${liveTracksById.size} temporary track${liveTracksById.size === 1 ? '' : 's'} saved. Keep the vehicle visible and in focus.`;
     setStatus(liveStatus, liveMessage, detections ? 'success' : '');
-    document.querySelector('#liveFrameBadge').textContent = 'ANALYZING';
-    liveTimer = setTimeout(processLiveFrame, 320);
+    scheduleLiveFrame();
   } catch (error) {
-    if (!liveActive) return;
+    if (!liveActive || runId !== liveRunId || sessionId !== liveSessionId) return;
     setStatus(liveStatus, `Live analysis paused: ${error.message}. Stop and check the API connection.`, 'warning');
     document.querySelector('#liveFrameBadge').textContent = 'PAUSED';
     liveActive = false;
@@ -273,24 +461,57 @@ async function processLiveFrame() {
 
 async function stopLive({ notify = true, message = 'Live camera stopped. Saved sightings remain searchable.' } = {}) {
   liveActive = false;
+  liveRunId += 1;
   clearTimeout(liveTimer);
+  liveTimer = null;
+  stopLivePreviewFpsMeasurement();
   if (liveStream) liveStream.getTracks().forEach(track => track.stop());
   liveStream = null;
   liveVideo.pause();
   liveVideo.srcObject = null;
+  liveVideo.removeAttribute('src');
+  liveVideo.load();
   liveFrame.classList.remove('live-frame-active');
   livePlaceholder.hidden = false;
-  liveOverlay.getContext('2d').clearRect(0, 0, liveOverlay.width, liveOverlay.height);
-  document.querySelector('#startLiveBtn').disabled = false;
-  document.querySelector('#stopLiveBtn').disabled = true;
+  liveOverlay.hidden = true;
+  clearLiveDetectionBoxes();
+  const startButton = document.querySelector('#startLiveBtn');
+  const stopButton = document.querySelector('#stopLiveBtn');
+  startButton.disabled = true;
+  stopButton.disabled = true;
   document.querySelector('#liveFrameBadge').textContent = 'STOPPED';
   const sessionId = liveSessionId;
   const base = liveApiBase;
-  liveSessionId = null;
-  if (notify && sessionId && base) {
-    try { await apiFetch(`${base}/api/live/sessions/${sessionId}`, { method: 'DELETE', keepalive: true }); } catch { /* Session expires when the API restarts. */ }
+  try {
+    if (liveFramePromise) await liveFramePromise;
+    if (notify && sessionId) {
+      if (!base) throw new Error('The live API address is unavailable.');
+      const response = await apiFetch(`${base}/api/live/sessions/${sessionId}`, {
+        method: 'DELETE',
+        keepalive: true,
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Could not stop session (${response.status}).`);
+      if (
+        data.stopped !== true
+        || data.persistence_completed !== true
+        || !Number.isSafeInteger(data.tracks_saved)
+      ) {
+        throw new Error('The API did not confirm that live sightings were saved.');
+      }
+    }
+    liveSessionId = null;
+    startButton.disabled = false;
+    stopButton.disabled = true;
+    setStatus(liveStatus, message);
+    return true;
+  } catch (error) {
+    startButton.disabled = Boolean(sessionId);
+    stopButton.disabled = !sessionId;
+    setStatus(liveStatus, `Could not confirm camera stop and saved sightings: ${error.message}. Retry Stop to check again.`, 'warning');
+    console.error('Could not confirm live camera stop and persistence.', error);
+    return false;
   }
-  setStatus(liveStatus, message);
 }
 
 document.querySelector('#startLiveBtn').addEventListener('click', async () => {
@@ -306,6 +527,7 @@ document.querySelector('#startLiveBtn').addEventListener('click', async () => {
       await liveVideo.play();
       liveFrame.classList.add('live-frame-active');
       livePlaceholder.hidden = true;
+      startLivePreviewFpsMeasurement();
     }
 
     stopButton.disabled = false;
@@ -325,11 +547,20 @@ document.querySelector('#startLiveBtn').addEventListener('click', async () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || `Could not start session (${response.status}).`);
     liveSessionId = data.session_id;
+    clearLiveDetectionBoxes();
+    liveRunId += 1;
+    liveDetectionFps = 0;
+    liveLastDetectionAt = 0;
+    updateLiveFrameBadge();
+    liveTracksById.clear();
+    liveTrackCardElements.clear();
+    renderTrackCards(liveTrackList, [], 'No vehicles detected in this view yet.');
+    liveTrackCount.textContent = '0';
     liveActive = true;
     stopButton.disabled = false;
     document.querySelector('#liveFrameBadge').textContent = 'ANALYZING';
     setStatus(liveStatus, 'Live tracking is on. Frames are sent to the configured API until you stop the camera.', 'success');
-    processLiveFrame();
+    scheduleLiveFrame();
   } catch (error) {
     liveActive = false;
     liveSessionId = null;
@@ -348,7 +579,7 @@ document.querySelector('#startLiveBtn').addEventListener('click', async () => {
   }
 });
 
-document.querySelector('#stopLiveBtn').addEventListener('click', () => stopLive());
+document.querySelector('#stopLiveBtn').addEventListener('click', () => { void stopLive(); });
 window.addEventListener('pagehide', () => { void stopLive({ notify: true }); });
 
 clipFileInput.addEventListener('change', () => {
@@ -420,7 +651,9 @@ document.querySelector('#searchForm').addEventListener('submit', async event => 
   event.preventDefault();
   try {
     const base = getApiBase();
-    if (!await checkApi()) throw new Error('Connect a reachable VehicleTrace API above before searching.');
+    if (!await checkApi()) {
+      throw new Error(`${apiState.textContent}. ${apiHint.textContent}`);
+    }
     const params = new URLSearchParams();
     const filters = [
       ['vehicle_type', document.querySelector('#searchType').value],
@@ -453,45 +686,98 @@ nlqSearchForm.addEventListener('submit', async event => {
   nlqResults.replaceChildren();
   setStatus(nlqStatus, 'Interpreting your query and searching saved sightings…', 'loading');
   try {
+    if (!await checkApi()) {
+      throw new Error(`${apiState.textContent}. ${apiHint.textContent}`);
+    }
     const base = getApiBase();
-    if (!await checkApi()) throw new Error('Connect a reachable VehicleTrace API above before searching.');
     const response = await apiFetch(`${base}/api/tracks/query`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query })
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || `Search returned ${response.status}.`);
+    const data = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(data?.detail || `Search returned ${response.status}.`);
+    const filterKeys = ['vehicle_type', 'colour', 'camera_id', 'min_seconds', 'max_seconds'];
+    const filtersAreValid = data?.filters
+      && typeof data.filters === 'object'
+      && !Array.isArray(data.filters)
+      && Object.keys(data.filters).length === filterKeys.length
+      && filterKeys.every(key => Object.prototype.hasOwnProperty.call(data.filters, key))
+      && (data.filters.vehicle_type === null || ['car', 'motorcycle', 'bus', 'truck'].includes(data.filters.vehicle_type))
+      && (data.filters.colour === null || ['white', 'silver / gray', 'black', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'unknown'].includes(data.filters.colour))
+      && (data.filters.camera_id === null || (typeof data.filters.camera_id === 'string' && data.filters.camera_id.trim().length > 0 && data.filters.camera_id.length <= 80))
+      && [data.filters.min_seconds, data.filters.max_seconds]
+        .every(value => value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0))
+      && (data.filters.min_seconds === null
+        || data.filters.max_seconds === null
+        || data.filters.min_seconds <= data.filters.max_seconds);
+    const tracksAreValid = Array.isArray(data?.tracks)
+      && data.tracks.every(track => track
+        && typeof track === 'object'
+        && !Array.isArray(track)
+        && Number.isSafeInteger(track.track_id)
+        && typeof track.vehicle_type === 'string'
+        && typeof track.colour === 'string'
+        && typeof track.camera_id === 'string'
+        && typeof track.first_seen === 'string'
+        && typeof track.last_seen === 'string'
+        && Number.isFinite(track.first_seconds)
+        && Number.isFinite(track.last_seconds)
+        && Number.isInteger(track.frames_seen)
+        && Number.isFinite(track.average_confidence)
+        && (track.evidence_crop === null || typeof track.evidence_crop === 'string'));
     if (
-      !Array.isArray(data.tracks)
-      || !data.filters
-      || typeof data.filters !== 'object'
-      || Array.isArray(data.filters)
+      !data
+      || !tracksAreValid
+      || !filtersAreValid
+      || !Array.isArray(data.unsupported_conditions)
+      || !data.unsupported_conditions.every(condition => typeof condition === 'string')
+      || !['supported', 'partial'].includes(data.query_coverage)
+      || typeof data.search_performed !== 'boolean'
+      || typeof data.time_filter_note !== 'string'
+      || typeof data.result_scope_note !== 'string'
       || !Number.isInteger(data.count)
+      || data.count < 0
       || data.count !== data.tracks.length
+      || (data.query_coverage === 'partial') !== (data.unsupported_conditions.length > 0)
+      || (!data.search_performed && data.count !== 0)
     ) {
       throw new Error('The API returned an invalid natural-language search response.');
     }
 
     renderNlqInterpretation(
       data.filters,
-      data.time_filter_note || 'Time filters refer only to seconds within a clip; real-world clock-time searches are not supported.'
+      data.time_filter_note,
+      data.unsupported_conditions,
+      data.result_scope_note
     );
-    renderTrackCards(nlqResults, data.tracks, 'No sightings match the interpreted filters. Try another description or analyze a clip first.');
+    renderTrackCards(
+      nlqResults,
+      data.tracks,
+      data.search_performed
+        ? 'No saved track summaries match the supported filters.'
+        : 'No search was run because the request cannot be tested against stored fields.'
+    );
+    const statusMessage = data.search_performed
+      ? `${data.count} saved track ${data.count === 1 ? 'summary' : 'summaries'} returned.${data.query_coverage === 'partial' ? ' Only supported filters were applied; review the unsupported conditions above.' : ''}`
+      : 'No search was run. The requested conditions are not represented in stored data.';
     setStatus(
       nlqStatus,
-      `${data.count} matching sighting${data.count === 1 ? '' : 's'} returned.`,
-      data.count ? 'success' : ''
+      statusMessage,
+      data.query_coverage === 'partial' || !data.search_performed ? 'warning' : data.count ? 'success' : ''
     );
   } catch (error) {
-    setStatus(nlqStatus, `Could not search using natural language: ${error.message}. Check the API address and start the service.`, 'warning');
+    const detail = error instanceof TypeError && error.message === 'Failed to fetch'
+      ? 'Browser could not reach the API. Check the URL, server, API key, and allowed CORS origin; do not open the page as file://.'
+      : error.message;
+    setStatus(nlqStatus, `Could not search using natural language: ${detail}`, 'warning');
   } finally {
     nlqSearchButton.disabled = false;
   }
 });
 
 apiUrlInput.addEventListener('change', async () => {
-  if (liveActive || liveSessionId) await stopLive({ message: 'API address changed. Start live tracking again to use the new address.' });
+  if ((liveActive || liveSessionId) && !await stopLive({ message: 'API address changed. Start live tracking again to use the new address.' })) return;
   await checkApi();
 });
 
